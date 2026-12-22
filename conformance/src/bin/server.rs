@@ -17,6 +17,10 @@ use rmcp::{
         streamable_http_server::session::local::LocalSessionManager,
     },
 };
+use rmcp_server_card::{
+    AiCatalog, CatalogEntry, Remote, ServerCard, catalog::AI_CATALOG_WELL_KNOWN_PATH,
+    server::DiscoveryService, server_card_url,
+};
 use serde_json::{Value, json};
 use tokio::sync::Mutex;
 use tracing_subscriber::EnvFilter;
@@ -26,6 +30,10 @@ const TEST_IMAGE_DATA: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAD
 // Small base64-encoded WAV (silence)
 const TEST_AUDIO_DATA: &str = "UklGRiQAAABXQVZFZm10IBAAAAABAAEARKwAAIhYAQACABAAZGF0YQAAAAA=";
 const CACHE_TTL_MS: u64 = 60_000;
+const SERVER_NAME: &str = "io.modelcontextprotocol/rust-conformance-server";
+const SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+const SERVER_TITLE: &str = "Rust MCP Conformance";
+const SERVER_DESCRIPTION: &str = "Rust MCP conformance test server";
 
 /// Helper to convert a serde_json::Value (must be an object) into a JsonObject
 fn json_object(v: Value) -> JsonObject {
@@ -847,8 +855,8 @@ impl ServerHandler for ConformanceServer {
                 .enable_skills_with_directory_read()
                 .build(),
         )
-        .with_server_info(Implementation::new("rust-conformance-server", "0.1.0"))
-        .with_instructions("Rust MCP conformance test server")
+        .with_server_info(server_info())
+        .with_instructions(SERVER_DESCRIPTION)
     }
 
     async fn initialize(
@@ -1908,6 +1916,12 @@ impl ServerHandler for ConformanceServer {
     }
 }
 
+fn server_info() -> Implementation {
+    Implementation::new(SERVER_NAME, SERVER_VERSION)
+        .with_title(SERVER_TITLE)
+        .with_description(SERVER_DESCRIPTION)
+}
+
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -1923,6 +1937,19 @@ async fn main() -> anyhow::Result<()> {
     tracing::info!("Starting conformance server on {}", bind_addr);
 
     let server = ConformanceServer::new();
+    let endpoint = format!("http://{bind_addr}/mcp");
+    let card_path = server_card_url("/mcp");
+    let card = ServerCard::from_implementation(SERVER_NAME, &server_info()).with_remote(
+        Remote::streamable_http(&endpoint).with_supported_protocol_versions(
+            <ConformanceServer as ServerHandler>::supported_protocol_versions(&server)
+                .iter()
+                .map(ToString::to_string),
+        ),
+    );
+    let catalog = AiCatalog::new(vec![
+        CatalogEntry::server_card_at(&card.name, card_path.clone())
+            .expect("the card name is reverse-DNS"),
+    ]);
     let config = StreamableHttpServerConfig::default()
         .with_allowed_origins([format!("http://{bind_addr}")])
         .enforce_origin_validation();
@@ -1932,7 +1959,13 @@ async fn main() -> anyhow::Result<()> {
         config,
     );
 
-    let router = axum::Router::new().route_service("/mcp", service);
+    let router = axum::Router::new()
+        .route_service("/mcp", service)
+        .route_service(&card_path, DiscoveryService::server_card(&card)?)
+        .route_service(
+            AI_CATALOG_WELL_KNOWN_PATH,
+            DiscoveryService::ai_catalog(&catalog)?,
+        );
 
     let listener = tokio::net::TcpListener::bind(&bind_addr).await?;
     tracing::info!("Conformance server listening on http://{}/mcp", bind_addr);
